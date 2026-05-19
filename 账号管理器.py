@@ -66,6 +66,80 @@ _FILE_LOCK = threading.Lock()
 
 
 # ═══════════════════════════════════════════════════════════════════
+# 日志系统
+# ═══════════════════════════════════════════════════════════════════
+
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+LOG_FILE = os.path.join(LOG_DIR, f"app_{datetime.now().strftime('%Y%m%d')}.log")
+_LOG_LOCK = threading.Lock()
+
+
+def _ensure_log_dir():
+    """确保日志目录存在"""
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+    except Exception:
+        pass
+
+
+def log(level, module, message):
+    """
+    写入日志到文件。
+    level: DEBUG / INFO / WARN / ERROR
+    module: 模块名，如 HOTKEY / ACCOUNT / INJECT / UI
+    message: 日志消息
+    """
+    _ensure_log_dir()
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    entry = f"[{timestamp}] [{level}] [{module}] {message}\n"
+    try:
+        with _LOG_LOCK:
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(entry)
+    except Exception:
+        pass
+
+
+def log_info(module, message):
+    log("INFO", module, message)
+
+
+def log_debug(module, message):
+    log("DEBUG", module, message)
+
+
+def log_warn(module, message):
+    log("WARN", module, message)
+
+
+def log_error(module, message):
+    log("ERROR", module, message)
+
+
+def cleanup_old_logs(max_days=7):
+    """清理超过 max_days 天的旧日志文件"""
+    try:
+        if not os.path.exists(LOG_DIR):
+            return
+        now = time.time()
+        for fname in os.listdir(LOG_DIR):
+            fpath = os.path.join(LOG_DIR, fname)
+            if os.path.isfile(fpath) and fname.endswith(".log"):
+                if now - os.path.getmtime(fpath) > max_days * 86400:
+                    try:
+                        os.remove(fpath)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
+# 启动时清理旧日志
+cleanup_old_logs()
+log_info("SYSTEM", f"═══ 程序启动 ═══ PID={os.getpid()}")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # 主题配置中心
 # ═══════════════════════════════════════════════════════════════════
 
@@ -3404,6 +3478,7 @@ class MainWindow(QWidget):
         signals.theme_changed.connect(self.on_theme_changed)
 
         self._register_hotkeys_once()
+        log_info("SYSTEM", f"MainWindow初始化完成: 账号数={len(self.db)}, 当前索引={self.current_idx}")
 
         cfg2 = load_config()
         op = cfg2.get('opacity', 100)
@@ -3442,36 +3517,79 @@ class MainWindow(QWidget):
 
     # ── 热键（一次注册，不再频繁解钩）──────────────────────────────
     def _register_hotkeys_once(self):
+        log_info("HOTKEY", "开始注册热键...")
         try:
             keyboard.unhook_all_hotkeys()
-        except Exception:
-            pass
-        try:
-            keyboard.add_hotkey('f4', lambda: signals.trigger_f4.emit(), suppress=True)
-            keyboard.add_hotkey('f2', lambda: signals.trigger_f2.emit(), suppress=True)
-            keyboard.add_hotkey('f3', lambda: signals.trigger_f3.emit(), suppress=True)
-            keyboard.add_hotkey('f8', lambda: signals.trigger_mini.emit(), suppress=True)
-            keyboard.add_hotkey('home', lambda: signals.trigger_home.emit(), suppress=True)
-        except Exception:
-            pass
-        # 定时器：每30秒检查热键是否存活，失效则自动重注册
+            log_debug("HOTKEY", "已清除旧热键绑定")
+        except Exception as e:
+            log_warn("HOTKEY", f"清除旧热键时异常: {e}")
+
+        hotkey_map = {
+            'f4': ('trigger_f4', lambda: signals.trigger_f4.emit()),
+            'f2': ('trigger_f2', lambda: signals.trigger_f2.emit()),
+            'f3': ('trigger_f3', lambda: signals.trigger_f3.emit()),
+            'f8': ('trigger_mini', lambda: signals.trigger_mini.emit()),
+            'home': ('trigger_home', lambda: signals.trigger_home.emit()),
+        }
+
+        registered = []
+        failed = []
+        for key, (name, callback) in hotkey_map.items():
+            try:
+                keyboard.add_hotkey(key, callback, suppress=True)
+                registered.append(key)
+                log_debug("HOTKEY", f"  ✓ 注册成功: {key} -> {name}")
+            except Exception as e:
+                failed.append(key)
+                log_error("HOTKEY", f"  ✗ 注册失败: {key} -> {name}, 错误: {e}")
+
+        if failed:
+            log_warn("HOTKEY", f"部分热键注册失败: {failed}，2秒后重试...")
+            # 延迟重试一次失败的热键
+            QTimer.singleShot(2000, lambda: self._retry_failed_hotkeys(failed, hotkey_map))
+        else:
+            log_info("HOTKEY", f"全部热键注册成功: {registered}")
+
+        # 定时器：每15秒检查热键是否存活，失效则自动重注册
         if not hasattr(self, '_hotkey_watchdog'):
             self._hotkey_watchdog = QTimer(self)
             self._hotkey_watchdog.timeout.connect(self._check_hotkeys_alive)
-            self._hotkey_watchdog.start(30000)
+            self._hotkey_watchdog.start(15000)
+            log_debug("HOTKEY", "热键看门狗已启动 (15s 间隔)")
+
+    def _retry_failed_hotkeys(self, failed_keys, hotkey_map):
+        """重试注册失败的热键"""
+        log_info("HOTKEY", f"重试注册热键: {failed_keys}")
+        still_failed = []
+        for key in failed_keys:
+            if key in hotkey_map:
+                name, callback = hotkey_map[key]
+                try:
+                    keyboard.add_hotkey(key, callback, suppress=True)
+                    log_info("HOTKEY", f"  ✓ 重试成功: {key}")
+                except Exception as e:
+                    still_failed.append(key)
+                    log_error("HOTKEY", f"  ✗ 重试仍失败: {key}, 错误: {e}")
+        if still_failed:
+            log_error("HOTKEY", f"以下热键无法注册，请检查是否有其他程序占用: {still_failed}")
 
     def _check_hotkeys_alive(self):
         """检查热键是否还在工作，如果被系统卸载则重新注册"""
         try:
             # keyboard 库内部维护 _hotkeys 字典，如果为空说明被清了
-            if not keyboard._hotkeys:
+            hotkeys_alive = bool(keyboard._hotkeys) if hasattr(keyboard, '_hotkeys') else True
+            if not hotkeys_alive:
+                log_warn("HOTKEY", "检测到热键已失效 (keyboard._hotkeys 为空)，正在重新注册...")
                 self._register_hotkeys_once()
-        except Exception:
+            else:
+                log_debug("HOTKEY", f"热键存活检查通过，当前注册数: {len(keyboard._hotkeys) if hasattr(keyboard, '_hotkeys') else '?'}")
+        except Exception as e:
             # 出任何异常都尝试重注册
+            log_error("HOTKEY", f"热键存活检查异常: {e}，尝试重新注册...")
             try:
                 self._register_hotkeys_once()
-            except Exception:
-                pass
+            except Exception as e2:
+                log_error("HOTKEY", f"重注册也失败: {e2}")
 
     # ── 渲染循环 ───────────────────────────────────────────────────
     def _render_tick(self):
@@ -4118,10 +4236,12 @@ class MainWindow(QWidget):
     # ── F3 复制账密 ────────────────────────────────────────────────
     def f3_copy_credentials(self):
         if not self.db:
+            log_warn("INJECT", "F3触发被忽略: db为空")
             return
         acc = self.db[self.current_idx]
         clip_text = f"{acc['user']}\n{acc['pwd']}"
         QApplication.clipboard().setText(clip_text)
+        log_info("INJECT", f"F3复制账密: idx={self.current_idx} user={acc['user'][:20]}")
         self.set_status_text(
             f"✓ F3: 账号+密码已复制 ({acc['user'][:20]})", T()['accent'].name()
         )
@@ -4211,9 +4331,11 @@ class MainWindow(QWidget):
     # ═══════════════════════════════════════════════════════════════
     def execute_f4_injection(self):
         if not self.db or self._is_injecting:
+            log_warn("INJECT", f"F4触发被忽略: db={bool(self.db)}, injecting={self._is_injecting}")
             return
         self._is_injecting = True
         acc = self.db[self.current_idx]
+        log_info("INJECT", f"F4触发: 注入账号 idx={self.current_idx} user={acc['user'][:20]}")
         self.set_status_text(f"⚡ F4触发：键入 {acc['user'][:20]}...")
         # 清焦点（避免注入到本窗口）
         self.clearFocus()
@@ -4249,18 +4371,22 @@ class MainWindow(QWidget):
             pyautogui.typewrite(pwd, interval=0.02)
             time.sleep(0.08)
             pyautogui.press('enter')
+            log_info("INJECT", f"F4注入完成: user={user[:20]}")
             signals.update_status.emit(
                 "✓ 账密注入完成！等待安全令页面后按 F2", T()['accent'].name()
             )
         except Exception as e:
+            log_error("INJECT", f"F4注入失败: {e}")
             signals.update_status.emit(f"✗ 注入失败: {e}", "#FF3030")
         finally:
             self._is_injecting = False
 
     def execute_f2_auto_fetch(self):
         if not self.db or self._is_injecting:
+            log_warn("INJECT", f"F2触发被忽略: db={bool(self.db)}, injecting={self._is_injecting}")
             return
         acc = self.db[self.current_idx]
+        log_info("INJECT", f"F2触发: 请求安全令 idx={self.current_idx}")
         self.set_status_text("⏳ F2触发：请求安全令...")
         self.clearFocus()
         threading.Thread(target=self._bg_f2, args=(acc['secret'],), daemon=True).start()
@@ -4268,8 +4394,10 @@ class MainWindow(QWidget):
     def _bg_f2(self, secret):
         code = get_token_from_api(secret)
         if code and len(code) == 6 and code.isdigit():
+            log_info("INJECT", f"F2安全令获取成功: {code}")
             signals.token_fetched_auto.emit(code)
         else:
+            log_error("INJECT", f"F2安全令获取失败: {code}")
             signals.update_status.emit(f"✗ 获取失败: {code}", "#FF3030")
 
     def on_token_fetched_auto(self, code):
@@ -4293,8 +4421,10 @@ class MainWindow(QWidget):
             pyautogui.typewrite(code, interval=0.02)
             time.sleep(0.08)
             pyautogui.press('enter')
+            log_info("INJECT", f"安全令注入完成: {code}")
             signals.update_status.emit(f"✓ 安全令 [{code}] 注入成功", T()['accent'].name())
         except Exception as e:
+            log_error("INJECT", f"安全令注入失败: {e}")
             signals.update_status.emit(f"✗ 注入失败: {e}", "#FF3030")
         finally:
             self._is_injecting = False
@@ -4380,12 +4510,11 @@ class MainWindow(QWidget):
     def go_next(self):
         if not self.db:
             return
-        # 标记当前账号已用 + 时间戳
-        if not self.db[self.current_idx].get("used"):
-            mark_account_used_now(self.db[self.current_idx])
-        else:
-            # 已用账号也更新时间（重新登录）
-            self.db[self.current_idx]['last_used'] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        # 无论是否已用过，点击"下一号"即表示打开了当前账号，必须记录时间戳
+        acc = self.db[self.current_idx]
+        acc['used'] = True
+        acc['last_used'] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        log_info("ACCOUNT", f"go_next: 标记账号已用 idx={self.current_idx} user={acc['user'][:20]} time={acc['last_used']}")
         save_accounts(self.db)
         # 每次切号都计数（无论账号是否首次使用）
         increment_today_stat()
@@ -4393,6 +4522,9 @@ class MainWindow(QWidget):
             self.current_idx += 1
             save_config(current_idx=self.current_idx)
             self.update_main_ui()
+            log_info("ACCOUNT", f"go_next: 切换到下一号 idx={self.current_idx}")
+        else:
+            log_info("ACCOUNT", f"go_next: 已是最后一号 idx={self.current_idx}")
         if self.list_window and self.list_window.isVisible():
             self.list_window.refresh_table()
 
@@ -4574,6 +4706,7 @@ def main():
 
     window = MainWindow()
     window.show()
+    log_info("SYSTEM", f"主窗口已显示，账号数={len(window.db)}，当前索引={window.current_idx}")
     sys.exit(app.exec())
 
 
