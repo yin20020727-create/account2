@@ -64,6 +64,62 @@ RECENT_USE_THRESHOLD_DAYS = 7
 # 文件读写锁
 _FILE_LOCK = threading.Lock()
 
+# ═══════════════════════════════════════════════════════════════════
+# 按键绑定系统 - 默认配置
+# ═══════════════════════════════════════════════════════════════════
+
+# 按键动作标识 -> 显示名称
+HOTKEY_ACTIONS = {
+    'inject_credentials': '注入账密 (原F4)',
+    'auto_fetch_token': '获取并注入安全令 (原F2)',
+    'copy_credentials': '复制账密 (原F3)',
+    'toggle_mini': '切换极简模式 (原F8)',
+    'toggle_overview': '切换总览窗口 (原Home)',
+}
+
+# 默认按键绑定 (键名兼容 keyboard 库格式，鼠标键用 "mouse_X" 表示)
+DEFAULT_KEYBINDINGS = {
+    'inject_credentials': 'f4',
+    'auto_fetch_token': 'f2',
+    'copy_credentials': 'f3',
+    'toggle_mini': 'f8',
+    'toggle_overview': 'home',
+}
+
+# 鼠标按键映射 (Windows raw input button codes)
+MOUSE_BUTTON_NAMES = {
+    'mouse_left': '鼠标左键',
+    'mouse_right': '鼠标右键',
+    'mouse_middle': '鼠标中键',
+    'mouse_x1': '鼠标侧键1 (后退)',
+    'mouse_x2': '鼠标侧键2 (前进)',
+}
+
+
+def get_keybindings():
+    """从配置文件读取当前按键绑定，缺省则用默认值"""
+    cfg = load_config()
+    bindings = cfg.get('keybindings', {})
+    # 合并默认值（确保新增的动作也有默认值）
+    result = dict(DEFAULT_KEYBINDINGS)
+    result.update(bindings)
+    return result
+
+
+def save_keybindings(bindings):
+    """保存按键绑定到配置文件"""
+    save_config(keybindings=bindings)
+
+
+def get_key_display_name(key_str):
+    """将按键标识转为用户可读的名称"""
+    if not key_str:
+        return '未绑定'
+    if key_str in MOUSE_BUTTON_NAMES:
+        return MOUSE_BUTTON_NAMES[key_str]
+    # keyboard 库的键名，首字母大写美化
+    return key_str.upper().replace('_', ' ')
+
 
 # ═══════════════════════════════════════════════════════════════════
 # 主题配置中心
@@ -2743,6 +2799,202 @@ class ThemePickerPanel(QWidget):
 
 
 # ═══════════════════════════════════════════════════════════════════
+# 按键绑定捕获控件
+# ═══════════════════════════════════════════════════════════════════
+
+class KeyBindingButton(QPushButton):
+    """
+    可点击按钮，进入"录制"模式后捕获下一个按键（包括鼠标侧键）。
+    支持：所有键盘按键 + 鼠标左/右/中/侧键1(X1)/侧键2(X2)。
+    """
+    key_changed = Signal(str)  # 发射新绑定的按键标识
+
+    def __init__(self, current_key='', parent=None):
+        super().__init__(parent)
+        self._current_key = current_key
+        self._recording = False
+        self._kb_hook = None
+        self._mouse_hook = None
+        self.setFixedHeight(34)
+        self.setMinimumWidth(130)
+        self.setCursor(QCursor(Qt.PointingHandCursor))
+        self._update_display()
+        self.clicked.connect(self._start_recording)
+
+    def _update_display(self):
+        if self._recording:
+            self.setText("⏺ 按下任意键...")
+            self.setStyleSheet("""
+                QPushButton {
+                    background: rgba(255, 80, 80, 0.25);
+                    color: #FF8080;
+                    border: 2px solid #FF5050;
+                    border-radius: 6px;
+                    font-size: 12px;
+                    font-weight: bold;
+                    padding: 4px 12px;
+                }
+            """)
+        else:
+            display = get_key_display_name(self._current_key)
+            self.setText(f"🎮 {display}")
+            self.setStyleSheet("""
+                QPushButton {
+                    background: rgba(0, 200, 255, 0.12);
+                    color: #00D4FF;
+                    border: 1.5px solid rgba(0, 200, 255, 0.4);
+                    border-radius: 6px;
+                    font-size: 12px;
+                    font-weight: bold;
+                    padding: 4px 12px;
+                }
+                QPushButton:hover {
+                    background: rgba(0, 200, 255, 0.25);
+                    border: 1.5px solid rgba(0, 200, 255, 0.7);
+                }
+            """)
+
+    def _start_recording(self):
+        """进入录制模式，等待用户按下任意按键"""
+        if self._recording:
+            return
+        self._recording = True
+        self._update_display()
+        # 注册键盘 hook（捕获下一次按键）
+        try:
+            self._kb_hook = keyboard.on_press(self._on_key_pressed, suppress=False)
+        except Exception:
+            pass
+        # 注册鼠标 hook（捕获鼠标按键，包括侧键）
+        self._start_mouse_hook()
+        # 5秒超时自动取消
+        QTimer.singleShot(5000, self._timeout_cancel)
+
+    def _on_key_pressed(self, event):
+        """键盘按键被按下"""
+        if not self._recording:
+            return
+        key_name = event.name  # keyboard 库返回的键名，如 'f4', 'a', 'ctrl'
+        if key_name == 'esc':
+            # Esc 取消录制
+            self._stop_recording()
+            return
+        self._set_key(key_name)
+
+    def _on_mouse_button(self, button_name):
+        """鼠标按键被按下 (由低级钩子回调)"""
+        if not self._recording:
+            return
+        self._set_key(button_name)
+
+    def _set_key(self, key_str):
+        """设置新按键并结束录制"""
+        self._current_key = key_str
+        self._stop_recording()
+        self._update_display()
+        self.key_changed.emit(key_str)
+
+    def _stop_recording(self):
+        """结束录制模式，清理 hooks"""
+        self._recording = False
+        # 移除键盘 hook
+        if self._kb_hook is not None:
+            try:
+                keyboard.unhook(self._kb_hook)
+            except Exception:
+                pass
+            self._kb_hook = None
+        # 移除鼠标 hook
+        self._stop_mouse_hook()
+        self._update_display()
+
+    def _timeout_cancel(self):
+        """超时未按键，自动取消"""
+        if self._recording:
+            self._stop_recording()
+
+    def _start_mouse_hook(self):
+        """安装 Windows 低级鼠标钩子来捕获侧键 (X1/X2)"""
+        if sys.platform != 'win32':
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            # 鼠标消息常量
+            WH_MOUSE_LL = 14
+            WM_XBUTTONDOWN = 0x020B
+            WM_MBUTTONDOWN = 0x0207
+            WM_LBUTTONDOWN = 0x0201
+            WM_RBUTTONDOWN = 0x0204
+
+            XBUTTON1 = 0x0001
+            XBUTTON2 = 0x0002
+
+            # MSLLHOOKSTRUCT
+            class MSLLHOOKSTRUCT(ctypes.Structure):
+                _fields_ = [
+                    ("pt", wintypes.POINT),
+                    ("mouseData", wintypes.DWORD),
+                    ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+                ]
+
+            HOOKPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_int, wintypes.WPARAM, ctypes.POINTER(MSLLHOOKSTRUCT)
+            )
+
+            def mouse_proc(nCode, wParam, lParam):
+                if nCode >= 0 and self._recording:
+                    if wParam == WM_LBUTTONDOWN:
+                        # 左键不绑定（避免无法操作UI）
+                        pass
+                    elif wParam == WM_RBUTTONDOWN:
+                        QTimer.singleShot(0, lambda: self._on_mouse_button('mouse_right'))
+                        return 1  # 吃掉事件
+                    elif wParam == WM_MBUTTONDOWN:
+                        QTimer.singleShot(0, lambda: self._on_mouse_button('mouse_middle'))
+                        return 1
+                    elif wParam == WM_XBUTTONDOWN:
+                        hi_word = (lParam.contents.mouseData >> 16) & 0xFFFF
+                        if hi_word == XBUTTON1:
+                            QTimer.singleShot(0, lambda: self._on_mouse_button('mouse_x1'))
+                        elif hi_word == XBUTTON2:
+                            QTimer.singleShot(0, lambda: self._on_mouse_button('mouse_x2'))
+                        return 1
+                return ctypes.windll.user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+            # 保持引用防止 GC
+            self._mouse_proc_ref = HOOKPROC(mouse_proc)
+            self._mouse_hook = ctypes.windll.user32.SetWindowsHookExW(
+                WH_MOUSE_LL, self._mouse_proc_ref,
+                ctypes.windll.kernel32.GetModuleHandleW(None), 0
+            )
+        except Exception:
+            self._mouse_hook = None
+
+    def _stop_mouse_hook(self):
+        """卸载 Windows 低级鼠标钩子"""
+        if sys.platform != 'win32':
+            return
+        if self._mouse_hook:
+            try:
+                ctypes.windll.user32.UnhookWindowsHookEx(self._mouse_hook)
+            except Exception:
+                pass
+            self._mouse_hook = None
+        self._mouse_proc_ref = None
+
+    def get_key(self):
+        return self._current_key
+
+    def set_key(self, key_str):
+        self._current_key = key_str
+        self._update_display()
+
+
+# ═══════════════════════════════════════════════════════════════════
 # 设置面板
 # ═══════════════════════════════════════════════════════════════════
 
@@ -2753,7 +3005,7 @@ class SettingsDialog(QWidget):
         self.parent_window = parent_window
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.resize(460, 600)
+        self.resize(460, 780)
         self._is_tracking = False
         self._start_pos = None
         self.setup_ui()
@@ -2888,6 +3140,45 @@ class SettingsDialog(QWidget):
         btn_backup_now.clicked.connect(self._backup_now)
         bk_btns.addWidget(btn_backup_now)
         layout.addLayout(bk_btns)
+
+        layout.addWidget(self._make_separator())
+
+        # 按键绑定
+        layout.addWidget(self._make_section_title("⌨️ 快捷键绑定"))
+        hint_lbl = QLabel("点击按钮后按下任意键/鼠标侧键 · Esc取消 · 5秒超时")
+        hint_lbl.setStyleSheet("color: #888; font-size: 10px; margin-bottom: 4px;")
+        layout.addWidget(hint_lbl)
+
+        self._keybind_buttons = {}
+        current_bindings = get_keybindings()
+        kb_grid = QGridLayout()
+        kb_grid.setSpacing(8)
+        kb_grid.setColumnStretch(0, 1)
+        kb_grid.setColumnStretch(1, 1)
+
+        for row, (action_id, action_name) in enumerate(HOTKEY_ACTIONS.items()):
+            lbl = QLabel(action_name)
+            lbl.setStyleSheet("color: #E0E0E0; font-size: 11px;")
+            kb_grid.addWidget(lbl, row, 0)
+
+            btn = KeyBindingButton(current_bindings.get(action_id, ''))
+            btn.key_changed.connect(lambda key, aid=action_id: self._on_keybind_changed(aid, key))
+            kb_grid.addWidget(btn, row, 1)
+            self._keybind_buttons[action_id] = btn
+
+        layout.addLayout(kb_grid)
+
+        kb_action_btns = QHBoxLayout()
+        btn_reset_keys = ThemedButton("🔄 恢复默认按键", 'orange')
+        btn_reset_keys.setFixedHeight(32)
+        btn_reset_keys.clicked.connect(self._reset_keybindings)
+        kb_action_btns.addWidget(btn_reset_keys)
+
+        btn_apply_keys = ThemedButton("✅ 应用并生效", 'green')
+        btn_apply_keys.setFixedHeight(32)
+        btn_apply_keys.clicked.connect(self._apply_keybindings)
+        kb_action_btns.addWidget(btn_apply_keys)
+        layout.addLayout(kb_action_btns)
 
         layout.addWidget(self._make_separator())
 
@@ -3043,6 +3334,38 @@ class SettingsDialog(QWidget):
             return
         save_config(stats={})
         self.parent_window.set_status_text("✓ 统计数据已清空")
+
+    # ── 按键绑定操作 ───────────────────────────────────────────────
+    def _on_keybind_changed(self, action_id, key_str):
+        """单个按键被修改时的回调（实时提示，不立即生效）"""
+        display = get_key_display_name(key_str)
+        action_name = HOTKEY_ACTIONS.get(action_id, action_id)
+        self.parent_window.set_status_text(
+            f"⌨️ [{action_name}] → {display}（点击'应用并生效'保存）", T()['text_color']
+        )
+
+    def _reset_keybindings(self):
+        """恢复所有按键为默认绑定"""
+        for action_id, btn in self._keybind_buttons.items():
+            default_key = DEFAULT_KEYBINDINGS.get(action_id, '')
+            btn.set_key(default_key)
+        save_keybindings(dict(DEFAULT_KEYBINDINGS))
+        self.parent_window._register_hotkeys_once()
+        self.parent_window.set_status_text("✓ 快捷键已恢复默认设置", T()['accent'].name())
+
+    def _apply_keybindings(self):
+        """保存当前设置的按键绑定并重新注册热键"""
+        bindings = {}
+        for action_id, btn in self._keybind_buttons.items():
+            bindings[action_id] = btn.get_key()
+        # 检查是否有重复绑定
+        values = [v for v in bindings.values() if v]
+        if len(values) != len(set(values)):
+            self.parent_window.set_status_text("✗ 存在重复按键绑定，请修改", "#FF3030")
+            return
+        save_keybindings(bindings)
+        self.parent_window._register_hotkeys_once()
+        self.parent_window.set_status_text("✓ 快捷键绑定已保存并生效！", T()['accent'].name())
 
     def _confirm(self, title, msg):
         box = QMessageBox(self)
@@ -3442,29 +3765,134 @@ class MainWindow(QWidget):
 
     # ── 热键（一次注册，不再频繁解钩）──────────────────────────────
     def _register_hotkeys_once(self):
+        # 清除旧的键盘热键
         try:
             keyboard.unhook_all_hotkeys()
         except Exception:
             pass
+        # 清除旧的鼠标热键钩子
+        self._uninstall_mouse_hotkey_hook()
+
+        # 从配置读取按键绑定
+        bindings = get_keybindings()
+
+        # 动作ID -> 信号映射
+        action_signal_map = {
+            'inject_credentials': lambda: signals.trigger_f4.emit(),
+            'auto_fetch_token': lambda: signals.trigger_f2.emit(),
+            'copy_credentials': lambda: signals.trigger_f3.emit(),
+            'toggle_mini': lambda: signals.trigger_mini.emit(),
+            'toggle_overview': lambda: signals.trigger_home.emit(),
+        }
+
+        # 分离键盘绑定和鼠标绑定
+        self._mouse_bindings = {}  # mouse_key -> callback
+
         try:
-            keyboard.add_hotkey('f4', lambda: signals.trigger_f4.emit(), suppress=True)
-            keyboard.add_hotkey('f2', lambda: signals.trigger_f2.emit(), suppress=True)
-            keyboard.add_hotkey('f3', lambda: signals.trigger_f3.emit(), suppress=True)
-            keyboard.add_hotkey('f8', lambda: signals.trigger_mini.emit(), suppress=True)
-            keyboard.add_hotkey('home', lambda: signals.trigger_home.emit(), suppress=True)
+            for action_id, key_str in bindings.items():
+                if not key_str or action_id not in action_signal_map:
+                    continue
+                callback = action_signal_map[action_id]
+                if key_str.startswith('mouse_'):
+                    # 鼠标按键绑定，交给鼠标钩子处理
+                    self._mouse_bindings[key_str] = callback
+                else:
+                    # 键盘按键绑定，用 keyboard 库注册
+                    keyboard.add_hotkey(key_str, callback, suppress=True)
         except Exception:
             pass
+
+        # 如果有鼠标绑定，安装全局鼠标钩子
+        if self._mouse_bindings:
+            self._install_mouse_hotkey_hook()
+
         # 定时器：每30秒检查热键是否存活，失效则自动重注册
         if not hasattr(self, '_hotkey_watchdog'):
             self._hotkey_watchdog = QTimer(self)
             self._hotkey_watchdog.timeout.connect(self._check_hotkeys_alive)
             self._hotkey_watchdog.start(30000)
 
+    def _install_mouse_hotkey_hook(self):
+        """安装全局低级鼠标钩子，用于监听鼠标按键作为热键触发"""
+        if sys.platform != 'win32':
+            return
+        if getattr(self, '_global_mouse_hook', None):
+            return  # 已安装
+        try:
+            from ctypes import wintypes
+
+            WH_MOUSE_LL = 14
+            WM_XBUTTONDOWN = 0x020B
+            WM_MBUTTONDOWN = 0x0207
+            WM_RBUTTONDOWN = 0x0204
+            XBUTTON1 = 0x0001
+            XBUTTON2 = 0x0002
+
+            class MSLLHOOKSTRUCT(ctypes.Structure):
+                _fields_ = [
+                    ("pt", wintypes.POINT),
+                    ("mouseData", wintypes.DWORD),
+                    ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+                ]
+
+            HOOKPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_int, wintypes.WPARAM, ctypes.POINTER(MSLLHOOKSTRUCT)
+            )
+
+            def mouse_hotkey_proc(nCode, wParam, lParam):
+                if nCode >= 0:
+                    triggered_key = None
+                    if wParam == WM_RBUTTONDOWN:
+                        triggered_key = 'mouse_right'
+                    elif wParam == WM_MBUTTONDOWN:
+                        triggered_key = 'mouse_middle'
+                    elif wParam == WM_XBUTTONDOWN:
+                        hi_word = (lParam.contents.mouseData >> 16) & 0xFFFF
+                        if hi_word == XBUTTON1:
+                            triggered_key = 'mouse_x1'
+                        elif hi_word == XBUTTON2:
+                            triggered_key = 'mouse_x2'
+
+                    if triggered_key and triggered_key in self._mouse_bindings:
+                        cb = self._mouse_bindings[triggered_key]
+                        # 使用 QTimer.singleShot 在主线程触发信号
+                        QTimer.singleShot(0, cb)
+                        return 1  # 吃掉事件，防止穿透
+
+                return ctypes.windll.user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+            self._mouse_hotkey_proc_ref = HOOKPROC(mouse_hotkey_proc)
+            self._global_mouse_hook = ctypes.windll.user32.SetWindowsHookExW(
+                WH_MOUSE_LL, self._mouse_hotkey_proc_ref,
+                ctypes.windll.kernel32.GetModuleHandleW(None), 0
+            )
+        except Exception:
+            self._global_mouse_hook = None
+
+    def _uninstall_mouse_hotkey_hook(self):
+        """卸载全局鼠标热键钩子"""
+        hook = getattr(self, '_global_mouse_hook', None)
+        if hook:
+            try:
+                ctypes.windll.user32.UnhookWindowsHookEx(hook)
+            except Exception:
+                pass
+        self._global_mouse_hook = None
+        self._mouse_hotkey_proc_ref = None
+        if not hasattr(self, '_mouse_bindings'):
+            self._mouse_bindings = {}
+
     def _check_hotkeys_alive(self):
         """检查热键是否还在工作，如果被系统卸载则重新注册"""
         try:
             # keyboard 库内部维护 _hotkeys 字典，如果为空说明被清了
-            if not keyboard._hotkeys:
+            bindings = get_keybindings()
+            has_kb_keys = any(
+                not v.startswith('mouse_') for v in bindings.values() if v
+            )
+            if has_kb_keys and not keyboard._hotkeys:
                 self._register_hotkeys_once()
         except Exception:
             # 出任何异常都尝试重注册
@@ -4542,6 +4970,7 @@ class MainWindow(QWidget):
             keyboard.unhook_all_hotkeys()
         except Exception:
             pass
+        self._uninstall_mouse_hotkey_hook()
         if hasattr(self, 'tray') and self.tray:
             self.tray.hide()
         super().closeEvent(event)
